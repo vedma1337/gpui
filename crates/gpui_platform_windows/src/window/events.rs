@@ -1421,7 +1421,7 @@ impl WindowsWindowInner {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<isize> {
-        if !self.hide_title_bar || self.state.is_fullscreen() {
+        if !self.hide_title_bar.get() || self.state.is_fullscreen() {
             return None;
         }
 
@@ -1511,7 +1511,7 @@ impl WindowsWindowInner {
 
     fn handle_wm_getobject(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         if self.destroyed.get() {
-            return hidden_titlebar_getobject_result(self.hide_title_bar, lparam);
+            return hidden_titlebar_getobject_result(self.hide_title_bar.get(), lparam);
         }
         // When the window draws its own titlebar, Windows still keeps
         // `WS_SYSMENU` / `WS_MINIMIZEBOX` / `WS_MAXIMIZEBOX` so Snap Layouts,
@@ -1522,7 +1522,7 @@ impl WindowsWindowInner {
         // Minimize/Maximize/Close buttons alongside the app's own caption
         // buttons. Return `E_NOINTERFACE` so UIA omits the hidden native
         // titlebar while leaving client-area AccessKit nodes untouched.
-        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar, lparam) {
+        if let Some(result) = hidden_titlebar_getobject_result(self.hide_title_bar.get(), lparam) {
             return Some(result);
         }
         // Calls made while the adapter is in use can pump messages, and the text
@@ -1547,7 +1547,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_create_msg(&self, handle: HWND) -> Option<isize> {
-        if self.hide_title_bar {
+        if self.hide_title_bar.get() {
             notify_frame_changed(handle);
             Some(0)
         } else {
@@ -1578,9 +1578,9 @@ impl WindowsWindowInner {
         let borders = &self.state.border_offset;
         let new_borders = borders.clone();
         new_borders
-            .update(handle, new_dpi, self.hide_title_bar)
+            .update(handle, new_dpi, self.hide_title_bar.get())
             .log_err()?;
-        if self.hide_title_bar {
+        if self.hide_title_bar.get() {
             // The top border is as thick as DWM draws it, which is only known once the window has
             // its new scale. `WM_DPICHANGED` makes up for the difference.
             new_borders.set_top(borders.top_offset.get());
@@ -1624,7 +1624,7 @@ impl WindowsWindowInner {
         let previous_top = self.state.border_offset.top_offset.get();
         self.state
             .border_offset
-            .update(handle, new_dpi, self.hide_title_bar)
+            .update(handle, new_dpi, self.hide_title_bar.get())
             .log_err();
 
         self.state
@@ -1652,7 +1652,7 @@ impl WindowsWindowInner {
         } else if lparam.0 != 0 {
             // SAFETY: WM_DPICHANGED supplies a non-null RECT valid for the duration of this message.
             let mut rect = unsafe { *(lparam.0 as *const RECT) };
-            if self.hide_title_bar {
+            if self.hide_title_bar.get() {
                 rect.bottom = rect
                     .bottom
                     .saturating_add(self.state.border_offset.top_offset.get() - previous_top);
@@ -1811,7 +1811,7 @@ impl WindowsWindowInner {
             Some(WindowControlArea::Drag) | None => None,
         };
 
-        if !self.hide_title_bar {
+        if !self.hide_title_bar.get() {
             // If the OS draws the title bar, we don't need to handle hit test messages.
             return drag_area;
         }
@@ -2015,7 +2015,7 @@ impl WindowsWindowInner {
         // Only app-drawn caption buttons are ours to end. With the OS title bar
         // `DefWindowProc` owns the press, its capture and the action.
         let captured = if button == MouseButton::Left
-            && self.hide_title_bar
+            && self.hide_title_bar.get()
             && let Some(control) = CaptionButton::from_hit(wparam.0 as u32)
         {
             // `DefWindowProc` captures the mouse for the caption press we take
@@ -2068,7 +2068,7 @@ impl WindowsWindowInner {
                     .caption_button_press
                     .set(CaptionButtonPress::AppHandled);
             }
-            if !captured && button == MouseButton::Left && self.hide_title_bar {
+            if !captured && button == MouseButton::Left && self.hide_title_bar.get() {
                 // `DefWindowProc` never sees this press. Capture the mouse as for a
                 // client press, or a drag from the title bar loses its moves and
                 // release once the pointer leaves the window.
@@ -2098,7 +2098,10 @@ impl WindowsWindowInner {
         };
         // SAFETY: The receiving HWND is live and position is writable.
         unsafe { ScreenToClient(handle, &mut position).ok().log_err() };
-        if button == MouseButton::Right && self.hide_title_bar && wparam.0 == HTCAPTION as usize {
+        if button == MouseButton::Right
+            && self.hide_title_bar.get()
+            && wparam.0 == HTCAPTION as usize
+        {
             let position = logical_point(
                 position.x as f32,
                 position.y as f32,
@@ -2145,7 +2148,7 @@ impl WindowsWindowInner {
                 .update(
                     handle,
                     unsafe { GetDpiForWindow(handle) },
-                    self.hide_title_bar,
+                    self.hide_title_bar.get(),
                 )
                 .log_err();
             // system settings may emit a window message which wants to take the refcell self.state, so drop it

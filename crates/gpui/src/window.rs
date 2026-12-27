@@ -4721,8 +4721,12 @@ impl Window {
             .set_traffic_light_position(position * self.content_scale);
     }
 
-    /// Shows or hides the native titlebar where supported. Currently only macOS
-    /// supports this, and the change includes the traffic light buttons.
+    /// Shows or hides the native titlebar, including its buttons. Currently only macOS and
+    /// Windows support this.
+    ///
+    /// On Windows the content takes the place of a hidden titlebar, as with
+    /// [`TitlebarOptions::appears_transparent`](crate::TitlebarOptions::appears_transparent). The
+    /// window keeps its size, unless a shown titlebar leaves less than the minimum for the content.
     pub fn set_native_titlebar_visibility(&self, visible: bool) {
         self.platform_window.set_native_titlebar_visibility(visible);
     }

@@ -255,7 +255,7 @@ pub(crate) struct WindowsWindowInner {
     state: WindowsWindowState,
     system_settings: WindowsSystemSettings,
     pub(crate) handle: AnyWindowHandle,
-    hide_title_bar: bool,
+    hide_title_bar: Cell<bool>,
     is_movable: bool,
     is_resizable: bool,
     is_minimizable: bool,
@@ -676,7 +676,7 @@ impl WindowsWindowInner {
             dialog_owner: crate::dialog::DialogOwner::new(hwnd),
             state,
             handle: context.handle,
-            hide_title_bar: context.hide_title_bar,
+            hide_title_bar: Cell::new(context.hide_title_bar),
             is_movable: context.is_movable,
             is_resizable: context.is_resizable,
             is_minimizable: context.is_minimizable,
@@ -785,6 +785,78 @@ impl WindowsWindowInner {
             .detach();
     }
 
+    fn set_title_bar_hidden(self: &Rc<Self>, hidden: bool) {
+        let this = self.clone();
+        self.resources
+            .executor
+            .spawn(async move {
+                if !this.is_registered() || this.hide_title_bar.replace(hidden) == hidden {
+                    return;
+                }
+                // SAFETY: This task runs on the owning thread of the live window.
+                let dpi = unsafe { GetDpiForWindow(this.hwnd) };
+                this.state
+                    .border_offset
+                    .update(this.hwnd, dpi, hidden)
+                    .log_err();
+                // The window keeps its place and only its client area grows or shrinks.
+                events::notify_frame_changed(this.hwnd);
+                this.grow_to_min_size();
+            })
+            .detach();
+    }
+
+    /// Like a new window, an open one grows if a thicker frame leaves less than the minimum size
+    /// for its content.
+    fn grow_to_min_size(&self) {
+        let Some(minimum) = self.state.min_size.get().filter(|_| self.is_resizable) else {
+            return;
+        };
+        let borders = &self.state.border_offset;
+        let window = rect_bounds(self.state.window_rect_for_frame(self.state.frame.get())).size;
+        let content = size(
+            window.width - DevicePixels(borders.width_offset.get()),
+            window.height - DevicePixels(borders.height_offset.get()),
+        );
+        let grown = content.max(&minimum.to_device_pixels(self.state.scale_factor.get()));
+        if grown != content {
+            self.resize_content(grown);
+        }
+    }
+
+    fn resize_content(&self, size: Size<DevicePixels>) {
+        if self.state.is_fullscreen() || self.state.is_maximized() {
+            return;
+        }
+        let (left, top, right, bottom) = self.state.border_offset.sides();
+        // SAFETY: The window is alive on its owner thread.
+        if unsafe { IsIconic(self.hwnd) }.as_bool() {
+            // A window that was maximized before is maximized again.
+            if self.state.restore.get().is_none() {
+                let mut rect = self.state.window_rect_for_frame(self.state.frame.get());
+                rect.right = rect.left + size.width.0 + left + right;
+                rect.bottom = rect.top + size.height.0 + top + bottom;
+                self.state.place_minimized(rect).log_err();
+            }
+            return;
+        }
+        // SAFETY: The window is still alive and its owner calls this on the UI thread.
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                size.width.0 + left + right,
+                size.height.0 + top + bottom,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .context("unable to set window content size")
+            .log_err();
+        }
+        self.state.sync_after_placement();
+    }
+
     fn toggle_fullscreen(self: &Rc<Self>) {
         let this = self.clone();
         self.resources
@@ -816,7 +888,7 @@ impl WindowsWindowInner {
                     };
                     this.state
                         .border_offset
-                        .update(this.hwnd, dpi, this.hide_title_bar)
+                        .update(this.hwnd, dpi, this.hide_title_bar.get())
                         .log_err();
                     if this.state.is_maximized() {
                         this.state.restore.set(Some(Restore::Maximized(frame)));
@@ -1408,37 +1480,9 @@ impl PlatformWindow for WindowsWindow {
             .resources
             .executor
             .spawn(async move {
-                if this.destroyed.get() || this.state.is_fullscreen() || this.state.is_maximized() {
-                    return;
+                if !this.destroyed.get() {
+                    this.resize_content(size.to_device_pixels(this.state.scale_factor.get()));
                 }
-                let size = size.to_device_pixels(this.state.scale_factor.get());
-                let (left, top, right, bottom) = this.state.border_offset.sides();
-                // SAFETY: The window is alive on its owner thread.
-                if unsafe { IsIconic(this.hwnd) }.as_bool() {
-                    // A window that was maximized before is maximized again.
-                    if this.state.restore.get().is_none() {
-                        let mut rect = this.state.window_rect_for_frame(this.state.frame.get());
-                        rect.right = rect.left + size.width.0 + left + right;
-                        rect.bottom = rect.top + size.height.0 + top + bottom;
-                        this.state.place_minimized(rect).log_err();
-                    }
-                    return;
-                }
-                // SAFETY: The window is still alive and this task runs on its UI thread.
-                unsafe {
-                    SetWindowPos(
-                        this.hwnd,
-                        None,
-                        0,
-                        0,
-                        size.width.0 + left + right,
-                        size.height.0 + top + bottom,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                    .context("unable to set window content size")
-                    .log_err();
-                }
-                this.state.sync_after_placement();
             })
             .detach();
     }
@@ -1648,6 +1692,10 @@ impl PlatformWindow for WindowsWindow {
             }
         });
         self.state.pending_minimize.set(Some(minimize));
+    }
+
+    fn set_native_titlebar_visibility(&self, visible: bool) {
+        self.inner.set_title_bar_hidden(!visible);
     }
 
     fn titlebar_double_click(&self, is_resizable: bool, _is_minimizable: bool) {
@@ -7752,7 +7800,7 @@ pub(crate) mod tests {
                 async move |_, hwnd, _| {
                     let inner = platform.window_for_test(hwnd).unwrap();
                     let borders = &inner.state.border_offset;
-                    if inner.hide_title_bar {
+                    if inner.hide_title_bar.get() {
                         // As if the window came from a display where this border is thicker.
                         borders.set_top(borders.top_offset.get() + 4);
                     }
@@ -9369,6 +9417,20 @@ pub(crate) mod tests {
         }
     }
 
+    fn minimize(hwnd: super::HWND) {
+        // SAFETY: ShowWindow runs on the test HWND's owner thread outside a GPUI update.
+        unsafe {
+            let _ = super::ShowWindow(hwnd, super::SW_SHOWMINNOACTIVE);
+        }
+    }
+
+    fn measure_window(hwnd: super::HWND) -> super::RECT {
+        let mut rect = super::RECT::default();
+        // SAFETY: The test's HWND is live and `rect` outlives the call.
+        unsafe { super::GetWindowRect(hwnd, &mut rect) }.unwrap();
+        rect
+    }
+
     fn restore(hwnd: super::HWND) {
         // SAFETY: Restore the test's live HWND outside the GPUI update without taking focus.
         unsafe {
@@ -9505,6 +9567,157 @@ pub(crate) mod tests {
         assert_eq!(bounds.origin, control_bounds.origin);
         assert_eq!(bounds.size.height, control_bounds.size.height);
         assert!(viewport.height >= minimum.height);
+        Ok(())
+    }
+
+    #[test]
+    fn native_titlebar_visibility_changes_an_open_window_like_a_new_one() -> anyhow::Result<()> {
+        use gpui::{TitlebarOptions, WindowBounds};
+        use std::rc::Rc;
+        use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Place {
+            Hidden,
+            Shown,
+            Maximized,
+            ChangedWhileMinimized,
+            ChangedInFullscreen,
+        }
+
+        let _desktop = private_desktop()?;
+        for place in [
+            Place::Hidden,
+            Place::Shown,
+            Place::Maximized,
+            Place::ChangedWhileMinimized,
+            Place::ChangedInFullscreen,
+        ] {
+            // Measures the window after each change, or as it was created for `None`.
+            let inspect = |titlebar, changes: &'static [Option<bool>]| {
+                let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+                inspect_window_on(
+                    platform.clone(),
+                    WindowBounds::Windowed,
+                    titlebar,
+                    async move |cx, hwnd, _| {
+                        let inner = platform.window_for_test(hwnd).unwrap();
+                        let measure = |cx: &mut gpui::AsyncWindowContext| {
+                            let mut window = super::RECT::default();
+                            let mut client = super::RECT::default();
+                            let mut origin = super::POINT::default();
+                            // SAFETY: The test's HWND is live and every output outlives its call.
+                            unsafe {
+                                GetWindowRect(hwnd, &mut window).unwrap();
+                                GetClientRect(hwnd, &mut client).unwrap();
+                                super::ClientToScreen(hwnd, &mut origin).unwrap();
+                            }
+                            let client = super::rect_bounds(client).size;
+                            let (viewport, scale) = cx
+                                .update(|window, _| (window.viewport_size(), window.scale_factor()))
+                                .unwrap();
+                            assert_eq!(viewport.to_device_pixels(scale), client, "{place:?}");
+                            (window, origin, client, inner.state.border_offset.sides())
+                        };
+                        if place != Place::Hidden {
+                            show(hwnd);
+                        }
+                        let mut measured = Vec::new();
+                        for change in changes {
+                            if place == Place::Maximized {
+                                maximize(hwnd);
+                            }
+                            if let Some(visible) = *change {
+                                if place == Place::ChangedWhileMinimized {
+                                    minimize(hwnd);
+                                }
+                                if place == Place::ChangedInFullscreen {
+                                    update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                                }
+                                let before = measure_window(hwnd);
+                                update_and_wait(cx, |window| {
+                                    window.set_native_titlebar_visibility(visible)
+                                })
+                                .await;
+                                assert_eq!(measure_window(hwnd), before, "{place:?}");
+                                if place == Place::ChangedInFullscreen {
+                                    update_and_wait(cx, |window| window.toggle_fullscreen()).await;
+                                }
+                            }
+                            if place == Place::Maximized {
+                                measured.push(measure(cx));
+                            }
+                            if matches!(place, Place::Maximized | Place::ChangedWhileMinimized) {
+                                restore(hwnd);
+                            }
+                            measured.push(measure(cx));
+                        }
+                        measured
+                    },
+                )
+            };
+            let shown = inspect(Some(TitlebarOptions::default()), &[None])?;
+            let hidden = inspect(None, &[None])?;
+            assert_ne!(shown, hidden, "{place:?}");
+            let changed = inspect(Some(TitlebarOptions::default()), &[Some(false), Some(true)])?;
+            assert_eq!(changed, [hidden, shown].concat(), "{place:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn showing_the_native_titlebar_keeps_the_minimum_size() -> anyhow::Result<()> {
+        #[derive(Clone, Copy, Debug)]
+        enum Place {
+            Windowed,
+            Minimized,
+            Maximized,
+            Fullscreen,
+        }
+
+        let _desktop = private_desktop()?;
+        let minimum = size(px(400.), px(300.));
+        for place in [
+            Place::Windowed,
+            Place::Minimized,
+            Place::Maximized,
+            Place::Fullscreen,
+        ] {
+            let (small, viewport, scale) = inspect_window(
+                gpui::WindowBounds::Windowed,
+                None,
+                async move |cx, hwnd, _| {
+                    show(hwnd);
+                    update_and_wait(cx, |window| {
+                        window.set_min_size(Some(minimum));
+                        window.resize(minimum);
+                    })
+                    .await;
+                    let small = cx.update(|window, _| window.viewport_size()).unwrap();
+                    match place {
+                        Place::Windowed => {}
+                        Place::Minimized => minimize(hwnd),
+                        Place::Maximized => maximize(hwnd),
+                        Place::Fullscreen => {
+                            update_and_wait(cx, |window| window.toggle_fullscreen()).await
+                        }
+                    }
+                    update_and_wait(cx, |window| window.set_native_titlebar_visibility(true)).await;
+                    match place {
+                        Place::Windowed => {}
+                        Place::Minimized | Place::Maximized => restore(hwnd),
+                        Place::Fullscreen => {
+                            update_and_wait(cx, |window| window.toggle_fullscreen()).await
+                        }
+                    }
+                    cx.update(|window, _| (small, window.viewport_size(), window.scale_factor()))
+                        .unwrap()
+                },
+            )?;
+            let minimum = minimum.to_device_pixels(scale);
+            assert_eq!(small.to_device_pixels(scale), minimum, "{place:?}");
+            assert_eq!(viewport.to_device_pixels(scale), minimum, "{place:?}");
+        }
         Ok(())
     }
 
@@ -9899,12 +10112,16 @@ pub(crate) mod tests {
         cx.foreground_executor().spawn(async {}).await;
     }
 
-    fn visible_frame(hwnd: super::HWND) -> Bounds<DevicePixels> {
-        // Windows 10 only reports the visible frame of a shown window.
+    fn show(hwnd: super::HWND) {
         // SAFETY: The test's HWND is live; showing it doesn't activate it.
         unsafe {
             let _ = super::ShowWindow(hwnd, super::SW_SHOWNA);
         }
+    }
+
+    fn visible_frame(hwnd: super::HWND) -> Bounds<DevicePixels> {
+        // Windows 10 only reports the visible frame of a shown window.
+        show(hwnd);
         let frame = super::visible_frame_rect(hwnd).unwrap();
         Bounds::from_corners(
             point(DevicePixels(frame.left), DevicePixels(frame.top)),
